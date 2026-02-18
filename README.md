@@ -1,8 +1,6 @@
 # HDRNet: Deep Bilateral Learning for Real-Time Image Enhancement
 
-<p align="center">
-  <img src="https://groups.csail.mit.edu/graphics/hdrnet/images/teaser.png" width="700">
-</p>
+
 
 A **PyTorch** implementation of the paper:
 
