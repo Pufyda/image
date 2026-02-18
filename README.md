@@ -1,4 +1,5 @@
 # HDRNet: Deep Bilateral Learning for Real-Time Image Enhancement
+<img width="1421" height="735" alt="Ekran Resmi 2026-02-19 00 48 13" src="https://github.com/user-attachments/assets/6f5b127c-c840-4909-963d-851708de1ba2" /> 
 
 
 
