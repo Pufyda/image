@@ -46,17 +46,9 @@ Full-res Input ─────────────────────�
 ---
 
 ## 🚀 Quick Start
+<div>This project is inspired by HDRNet; however, I am implementing a simplified adaptation of the original method rather than directly reproducing the paper.
+Additionally, HDRNet serves only as a foundational baseline for this work, as the project is intended for a different application domain.</div>
 
-### Installation
-
-```bash
-# Clone the repository
-git clone https://github.com/yourusername/hdrnet-pytorch.git
-cd hdrnet-pytorch
-
-# Install dependencies
-pip install -r requirements.txt
-```
 
 ### Requirements
 
