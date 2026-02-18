@@ -1,0 +1,122 @@
+---
+alwaysApply: true
+---
+
+# HDRNet PyTorch Implementation
+
+## Project Overview
+
+This is a **PyTorch implementation** of the paper "Deep Bilateral Learning for Real-Time Image Enhancement" (Gharbi et al., SIGGRAPH 2017). The network learns to enhance images in real-time using bilateral grids.
+
+## Architecture Summary
+
+```
+Full-res Input ─────────────────────────────────┬───────────> Output
+       │                                        │               ↑
+       ▼                                        ▼               │
+  Low-res (256×256) ──> CNN ──> Bilateral Grid ──> Slice & Apply
+                         │            ↑
+                    Global Features ──┘
+```
+
+**Key Concept**: Process at low resolution, apply at full resolution.
+
+## File Structure
+
+| File | Purpose |
+|------|---------|
+| [hdrnet/model.py](mdc:hdrnet/model.py) | Main `HDRNet` class and architecture |
+| [hdrnet/layers.py](mdc:hdrnet/layers.py) | `BilateralSlice`, `BilateralSliceApply`, `GuideNN` |
+| [hdrnet/dataset.py](mdc:hdrnet/dataset.py) | `HDRNetDataset` for paired images with OpenCV |
+| [hdrnet/utils.py](mdc:hdrnet/utils.py) | Image I/O, metrics (PSNR, SSIM), visualization |
+| [train.py](mdc:train.py) | Training script with TensorBoard logging |
+| [inference.py](mdc:inference.py) | Inference for single images or directories |
+| [demo.py](mdc:demo.py) | Quick demo to test without training |
+
+## Key Classes & Functions
+
+### Model Components (`hdrnet/model.py`)
+
+- `HDRNet` - Main model class
+  - `forward(full_res, low_res)` → enhanced image
+  - `get_grid()` → bilateral grid for visualization
+  - `get_guide()` → guidance map for visualization
+
+- `SpatialFeatures` - Extracts spatial features from low-res input
+- `GlobalFeatures` - Captures image-wide statistics  
+- `LocalFeatures` - Processes local details
+- `CoefficientPrediction` - Predicts affine coefficients for bilateral grid
+
+### Bilateral Operations (`hdrnet/layers.py`)
+
+- `BilateralSlice` - Slices 3D grid using 2D guidance map
+- `BilateralSliceApply` - Applies sliced affine transforms to image
+- `GuideNN` - Learns guidance map from full-res input (lightweight 1×1 convs)
+
+### Data Loading (`hdrnet/dataset.py`)
+
+- `HDRNetDataset` - Expects paired `input/` and `output/` folders
+- `SingleImageDataset` - For inference (no pairs needed)
+- Uses **OpenCV** for image loading and preprocessing
+
+## Important Implementation Details
+
+1. **Bilateral Grid Shape**: `(B, 12, D, H, W)` where 12 = 3 output channels × 4 affine coefficients
+
+2. **Affine Transform Layout**: `[r_r, r_g, r_b, r_o, g_r, g_g, g_b, g_o, b_r, b_g, b_b, b_o]`
+   - First 3 are weights, last is bias per channel
+
+3. **Guide Map**: Values in `[0, 1]`, used as "depth" coordinate for bilateral slicing
+
+4. **Initialization**: Coefficients initialized to identity transform (diagonal = 1)
+
+5. **LayerNorm vs BatchNorm**: FC layers use `LayerNorm` to support batch_size=1
+
+## Common Usage Patterns
+
+### Training
+```python
+python train.py --data_root data/train --val_root data/val --epochs 100 --batch_size 4
+```
+
+### Inference
+```python
+from inference import enhance_image
+enhanced = enhance_image('photo.jpg', checkpoint_path='model.pth')
+```
+
+### Custom Model
+```python
+from hdrnet import create_hdrnet
+model = create_hdrnet({
+    'low_res_size': 256,
+    'base_features': 8,
+    'grid_depth': 8,
+    'use_guide_nn': True
+})
+```
+
+## Dependencies
+
+- **PyTorch** ≥2.0 - Neural network framework
+- **OpenCV** ≥4.8 - Image loading/processing
+- **TensorBoard** - Training visualization
+- Supports **CUDA**, **MPS** (Apple Silicon), and **CPU**
+
+## Data Format
+
+```
+data_root/
+├── input/
+│   ├── image001.jpg  (original)
+│   └── ...
+└── output/
+    ├── image001.jpg  (enhanced, same filename!)
+    └── ...
+```
+
+## Performance Notes
+
+- ~480K parameters (very lightweight)
+- Full-res processing via bilateral slicing (not pixel-wise CNN)
+- ~15ms inference at 1080p on modern GPUs

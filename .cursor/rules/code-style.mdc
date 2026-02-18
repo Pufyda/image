@@ -1,0 +1,80 @@
+---
+globs: "*.py"
+---
+
+# Python Code Style for HDRNet
+
+## General Guidelines
+
+- Use **type hints** for function arguments and returns
+- Docstrings in Google style with Args/Returns sections
+- Classes inherit from `nn.Module` for PyTorch components
+- Keep tensor shapes documented: `(B, C, H, W)` format
+
+## Tensor Conventions
+
+- Images: `(B, C, H, W)` in PyTorch, `(H, W, C)` in NumPy
+- Pixel values: `[0, 1]` float range (not 0-255)
+- Channel order: **RGB** (convert from BGR when using OpenCV)
+
+## Naming Conventions
+
+```python
+# Models and layers: PascalCase
+class HDRNet(nn.Module):
+    pass
+
+# Functions and variables: snake_case  
+def compute_psnr(pred, target):
+    pass
+
+# Constants: UPPER_SNAKE_CASE
+LOW_RES_SIZE = 256
+```
+
+## Import Order
+
+```python
+# Standard library
+import os
+import time
+
+# Third-party
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+
+# Local
+from hdrnet import create_hdrnet
+from hdrnet.utils import load_image
+```
+
+## PyTorch Patterns
+
+```python
+# Always use no_grad for inference
+with torch.no_grad():
+    output = model(input)
+
+# Device handling
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+model = model.to(device)
+input = input.to(device)
+
+# Checkpoint saving
+torch.save({
+    'model_state_dict': model.state_dict(),
+    'optimizer_state_dict': optimizer.state_dict(),
+    'epoch': epoch
+}, path)
+```
+
+## OpenCV Image Loading
+
+```python
+# Always convert BGR→RGB and normalize to [0,1]
+img = cv2.imread(path, cv2.IMREAD_COLOR)
+img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+img = img.astype(np.float32) / 255.0
+```
