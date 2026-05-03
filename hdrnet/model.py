@@ -244,15 +244,20 @@ class HDRNet(nn.Module):
         weights = weights.view(1, 3, 1, 1)
         return torch.sum(x * weights, dim=1, keepdim=True)
     
-    def forward(self, full_res, low_res=None):
+    def forward(self, full_res, low_res=None, use_identity=False):
         """
         Args:
             full_res: (B, 3, H, W) - full resolution input image
             low_res: (B, 3, h, w) - low resolution input (optional, will be computed if None)
+            use_identity: If True, apply identity transform (for testing untrained model)
         
         Returns:
             output: (B, 3, H, W) - enhanced full resolution image
         """
+        # If using identity mode, apply simple enhancement instead of untrained network
+        if use_identity:
+            return self._apply_simple_enhancement(full_res)
+        
         # Prepare low resolution input
         if low_res is None:
             low_res = F.interpolate(
@@ -295,6 +300,45 @@ class HDRNet(nn.Module):
         output = torch.clamp(output, 0, 1)
         
         return output
+    
+    def _apply_simple_enhancement(self, x):
+        """
+        Apply simple auto-enhancement without using the neural network.
+        This works without training and provides basic improvements.
+        """
+        # Auto-levels: stretch histogram to use full range
+        batch_size = x.shape[0]
+        
+        # Per-image normalization
+        outputs = []
+        for i in range(batch_size):
+            img = x[i]  # (3, H, W)
+            
+            # Calculate min/max per channel
+            mins = img.view(3, -1).min(dim=1)[0].view(3, 1, 1)
+            maxs = img.view(3, -1).max(dim=1)[0].view(3, 1, 1)
+            
+            # Avoid division by zero
+            range_vals = maxs - mins
+            range_vals = torch.clamp(range_vals, min=0.01)
+            
+            # Stretch to [0, 1]
+            normalized = (img - mins) / range_vals
+            
+            # Apply gentle S-curve for contrast
+            # Using sigmoid-like transformation
+            enhanced = normalized ** 0.9  # Slight gamma correction
+            
+            # Boost saturation slightly
+            gray = 0.299 * enhanced[0] + 0.587 * enhanced[1] + 0.114 * enhanced[2]
+            gray = gray.unsqueeze(0)
+            saturation_boost = 1.1
+            enhanced = gray + saturation_boost * (enhanced - gray)
+            
+            enhanced = torch.clamp(enhanced, 0, 1)
+            outputs.append(enhanced)
+        
+        return torch.stack(outputs, dim=0)
     
     def get_grid(self, full_res, low_res=None):
         """

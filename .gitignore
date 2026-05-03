@@ -43,6 +43,11 @@ logs/
 *.pth
 *.pt
 
+# Next.js
+web/.next/
+web/out/
+web/node_modules/
+
 # OS
 .DS_Store
 Thumbs.db

@@ -1,6 +1,6 @@
 """
-HDRNet Custom Layers
-Implementation of bilateral grid operations and slicing for Deep Bilateral Learning.
+HDRNet Özel Katmanlar
+Deep Bilateral Learning için bilateral grid işlemleri ve slicing implementasyonu.
 """
 
 import torch
@@ -11,8 +11,8 @@ import numpy as np
 
 class BilateralSlice(nn.Module):
     """
-    Bilateral Slicing operation.
-    Slices a bilateral grid using a guidance map to produce affine coefficients.
+    Bilateral Slicing işlemi.
+    Guidance map kullanarak bilateral grid’den affine katsayıları keser.
     """
     
     def __init__(self):
@@ -21,25 +21,25 @@ class BilateralSlice(nn.Module):
     def forward(self, grid, guide):
         """
         Args:
-            grid: (B, C, D, H, W) - bilateral grid with affine coefficients
-            guide: (B, 1, H_full, W_full) - guidance map (normalized to [0, 1])
-        
+            grid: (B, C, D, H, W) - affine katsayıları içeren bilateral grid
+            guide: (B, 1, H_full, W_full) - guidance map ([0, 1] aralığında normalize)
+
         Returns:
-            output: (B, C, H_full, W_full) - sliced affine coefficients
+            output: (B, C, H_full, W_full) - kesilmiş affine katsayılar
         """
         device = grid.device
         batch_size, coeffs, grid_d, grid_h, grid_w = grid.shape
         _, _, full_h, full_w = guide.shape
         
-        # Create coordinate grids
-        # X and Y coordinates normalized to [-1, 1] for grid_sample
+        # Koordinat gridleri oluştur
+        # grid_sample için X ve Y koordinatları [-1, 1] aralığında normalize edilir
         xx = torch.linspace(-1, 1, full_w, device=device)
         yy = torch.linspace(-1, 1, full_h, device=device)
         
-        # Z coordinate from guide, scaled to [-1, 1]
+        # Guide'dan gelen Z koordinatı, [-1, 1] aralığına ölçeklenir
         guide_scaled = guide * 2 - 1  # (B, 1, H_full, W_full)
         
-        # Create meshgrid
+        # Meshgrid oluştur
         grid_y, grid_x = torch.meshgrid(yy, xx, indexing='ij')
         grid_x = grid_x.unsqueeze(0).unsqueeze(-1).expand(batch_size, full_h, full_w, 1)
         grid_y = grid_y.unsqueeze(0).unsqueeze(-1).expand(batch_size, full_h, full_w, 1)
@@ -48,12 +48,12 @@ class BilateralSlice(nn.Module):
         # Sampling grid: (B, H_full, W_full, 3) -> (x, y, z)
         sample_grid = torch.cat([grid_x, grid_y, grid_z], dim=-1)
         
-        # grid_sample expects (B, C, D, H, W) and grid (B, D_out, H_out, W_out, 3)
-        # We want to sample at each (x, y) position with depth z from guide
-        # Reshape for 3D sampling
+        # grid_sample fonksiyonu (B, C, D, H, W) ve (B, D_out, H_out, W_out, 3) bekler
+        # Biz her (x, y) konumu için guide'dan gelen z ile örnekleme yapmak istiyoruz
+        # 3D örnekleme için reshape yapılır
         sample_grid = sample_grid.unsqueeze(1)  # (B, 1, H_full, W_full, 3)
         
-        # Sample from the bilateral grid
+        # Bilateral grid’den örnekleme yapılır
         output = F.grid_sample(
             grid, 
             sample_grid, 
@@ -62,7 +62,7 @@ class BilateralSlice(nn.Module):
             align_corners=True
         )
         
-        # Output shape: (B, C, 1, H_full, W_full)
+        # Çıktı boyutu: (B, C, 1, H_full, W_full)
         output = output.squeeze(2)  # (B, C, H_full, W_full)
         
         return output
@@ -70,7 +70,7 @@ class BilateralSlice(nn.Module):
 
 class BilateralSliceApply(nn.Module):
     """
-    Applies sliced affine transformation to the input image.
+    Kesilmiş affine dönüşümü giriş görüntüsüne uygular.
     """
     
     def __init__(self):
@@ -80,35 +80,34 @@ class BilateralSliceApply(nn.Module):
     def forward(self, grid, guide, input_image):
         """
         Args:
-            grid: (B, 12, D, H, W) - bilateral grid (3 output channels x 4 coeffs each)
+            grid: (B, 12, D, H, W) - bilateral grid (3 çıkış kanalı x 4 katsayı)
             guide: (B, 1, H_full, W_full) - guidance map
-            input_image: (B, 3, H_full, W_full) - input RGB image
-        
+            input_image: (B, 3, H_full, W_full) - giriş RGB görüntü
+
         Returns:
-            output: (B, 3, H_full, W_full) - transformed image
+            output: (B, 3, H_full, W_full) - dönüştürülmüş görüntü
         """
-        # Slice the grid using the guide
+        # Guide kullanılarak grid kesilir
         coeffs = self.slice(grid, guide)  # (B, 12, H_full, W_full)
         
-        # Apply affine transformation per pixel
-        # coeffs layout: [r_r, r_g, r_b, r_o, g_r, g_g, g_b, g_o, b_r, b_g, b_b, b_o]
-        # For each output channel: out_c = sum(coeff_c_i * in_i) + offset_c
+        # Piksel bazlı affine dönüşüm uygulanır
+        # coeffs düzeni: [r_r, r_g, r_b, r_o, g_r, g_g, g_b, g_o, b_r, b_g, b_b, b_o]
+        # Her çıkış kanalı için: out_c = sum(coeff_c_i * in_i) + offset_c
         
         batch_size = input_image.shape[0]
         
-        # Reshape coefficients for matrix multiplication
+        # Katsayıları matris çarpımı için yeniden şekillendir
         # (B, 12, H, W) -> (B, 3, 4, H, W)
         coeffs = coeffs.view(batch_size, 3, 4, coeffs.shape[2], coeffs.shape[3])
         
-        # Split into weights and biases
+        # Ağırlıklar ve bias’lar ayrılır
         weights = coeffs[:, :, :3, :, :]  # (B, 3, 3, H, W)
         biases = coeffs[:, :, 3:, :, :]   # (B, 3, 1, H, W)
         
-        # Apply transformation: out = weights @ input + biases
-        # input_image: (B, 3, H, W) -> (B, 3, 1, H, W)
+        # Dönüşüm uygulanır: out = weights @ input + biases
         input_expanded = input_image.unsqueeze(2)
         
-        # Perform element-wise multiplication and sum
+        # Eleman bazlı çarpım ve toplama işlemi yapılır
         output = torch.sum(weights * input_expanded, dim=2) + biases.squeeze(2)
         
         return output
@@ -116,7 +115,7 @@ class BilateralSliceApply(nn.Module):
 
 class ConvBlock(nn.Module):
     """
-    Convolution block with optional batch normalization and activation.
+    Opsiyonel batch normalization ve aktivasyon içeren convolution bloğu.
     """
     
     def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, 
@@ -145,8 +144,8 @@ class ConvBlock(nn.Module):
 
 class FC(nn.Module):
     """
-    Fully connected layer with optional batch normalization and activation.
-    Using LayerNorm instead of BatchNorm1d to avoid issues with batch_size=1.
+    Opsiyonel batch normalization ve aktivasyon içeren fully connected katman.
+    BatchNorm yerine LayerNorm kullanılır (batch_size=1 problemi için).
     """
     
     def __init__(self, in_features, out_features, use_bn=True, activation='relu'):
@@ -155,7 +154,7 @@ class FC(nn.Module):
         layers = [nn.Linear(in_features, out_features, bias=not use_bn)]
         
         if use_bn:
-            # Use LayerNorm instead of BatchNorm1d to handle batch_size=1
+            # BatchNorm yerine LayerNorm kullanılır
             layers.append(nn.LayerNorm(out_features))
         
         if activation == 'relu':
@@ -173,8 +172,8 @@ class FC(nn.Module):
 
 class GuideNN(nn.Module):
     """
-    Guide Network - learns the guidance map from full resolution input.
-    A lightweight network that produces a per-pixel intensity value.
+    Guide Network - tam çözünürlüklü girişten guidance map öğrenir.
+    Her piksel için yoğunluk (intensity) değeri üretir.
     """
     
     def __init__(self, in_channels=3, num_features=16):
@@ -183,11 +182,10 @@ class GuideNN(nn.Module):
         self.conv1 = ConvBlock(in_channels, num_features, kernel_size=1, padding=0, use_bn=False)
         self.conv2 = nn.Conv2d(num_features, 1, kernel_size=1, padding=0)
         
-        # Initialize with identity-like mapping (grayscale)
+        # İlk conv katmanı luminance benzeri olacak şekilde başlatılır
         self._initialize_weights()
     
     def _initialize_weights(self):
-        # Initialize first conv to approximate luminance
         with torch.no_grad():
             self.conv1.block[0].weight.data.normal_(0, 0.01)
             self.conv1.block[0].bias.data.zero_()
@@ -195,10 +193,10 @@ class GuideNN(nn.Module):
     def forward(self, x):
         """
         Args:
-            x: (B, 3, H, W) - full resolution input image
-        
+            x: (B, 3, H, W) - tam çözünürlüklü giriş görüntüsü
+
         Returns:
-            guide: (B, 1, H, W) - guidance map in [0, 1]
+            guide: (B, 1, H, W) - [0, 1] aralığında guidance map
         """
         x = self.conv1(x)
         x = self.conv2(x)
@@ -208,8 +206,8 @@ class GuideNN(nn.Module):
 
 class PointwiseNN(nn.Module):
     """
-    Pointwise neural network for computing guidance.
-    More expressive than simple GuideNN.
+    Guidance hesaplamak için kullanılan pointwise neural network.
+    Basit GuideNN'e göre daha esnek ve güçlüdür.
     """
     
     def __init__(self, in_channels=3, num_features=16, num_layers=3):
@@ -217,14 +215,14 @@ class PointwiseNN(nn.Module):
         
         layers = []
         
-        # First layer
+        # İlk katman
         layers.append(ConvBlock(in_channels, num_features, kernel_size=1, padding=0, use_bn=False))
         
-        # Middle layers
+        # Orta katmanlar
         for _ in range(num_layers - 2):
             layers.append(ConvBlock(num_features, num_features, kernel_size=1, padding=0, use_bn=False))
         
-        # Last layer
+        # Son katman
         layers.append(nn.Conv2d(num_features, 1, kernel_size=1, padding=0))
         layers.append(nn.Sigmoid())
         

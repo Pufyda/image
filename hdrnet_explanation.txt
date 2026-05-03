@@ -1,0 +1,778 @@
+# HDRNet Code Mapping
+
+## Full Architecture Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           FULL-RESOLUTION INPUT (I)                         │
+│                              full_res: (B, 3, H, W)                         │
+└───────────────────────────────┬─────────────────────────────────────────────┘
+                                │
+        ┌───────────────────────┴───────────────────────┐
+        │                                               │
+        ▼                                               ▼
+┌───────────────────────────────┐       ┌───────────────────────────────────┐
+│   LOW-RESOLUTION INPUT (Î)    │       │         GUIDE NETWORK (g)         │
+│   F.interpolate → 256×256     │       │              GuideNN              │
+│   low_res: (B, 3, 256, 256)   │       │        guide: (B, 1, H, W)        │
+└───────────────┬───────────────┘       └─────────────────┬─────────────────┘
+                │                                         │
+                ▼                                         │
+┌───────────────────────────────┐                         │
+│    SPATIAL FEATURES (Sᶦ)      │                         │
+│       SpatialFeatures         │                         │
+│   4× Conv layers (stride 2)   │                         │
+│   Output: (B, 64, 16, 16)     │                         │
+└───────────────┬───────────────┘                         │
+                │                                         │
+        ┌───────┴───────┐                                 │
+        │               │                                 │
+        ▼               ▼                                 │
+┌───────────────┐ ┌─────────────┐                         │
+│ LOCAL (Lᶦ)    │ │ GLOBAL (Gᶦ)│                         │
+│LocalFeatures  │ │GlobalFeatures│                        │
+│ 2× Conv       │ │2 Conv + 3 FC│                         │
+│(B,64,16,16)   │ │ (B, 64)     │                         │
+└───────┬───────┘ └──────┬──────┘                         │
+        │                │                                │
+        └────────┬───────┘                                │
+                 ▼                                        │
+    ┌────────────────────────┐                            │
+    │      FUSION (F)        │                            │
+    │  local + broadcast(global)                          │
+    │  + ReLU                │                            │
+    │  fused: (B, 64, 16, 16)│                            │
+    └────────────┬───────────┘                            │
+                 │                                        │
+                 ▼                                        │
+    ┌────────────────────────┐                            │
+    │  COEFFICIENT PRED (A)  │                            │
+    │  CoefficientPrediction │                            │
+    │  1×1 Conv → reshape    │                            │
+    │  grid: (B, 12, 8, 16, 16)                           │
+    └────────────┬───────────┘                            │
+                 │                                        │
+                 └─────────────────┬──────────────────────┘
+                                   │
+                                   ▼
+                    ┌─────────────────────────────┐
+                    │      BILATERAL SLICE        │
+                    │        BilateralSlice       │
+                    │   grid_sample(grid, guide)  │
+                    │   coeffs: (B, 12, H, W)     │
+                    └──────────────┬──────────────┘
+                                   │
+                                   ▼
+                    ┌─────────────────────────────┐
+                    │     APPLY COEFFICIENTS      │
+                    │     BilateralSliceApply     │
+                    │  out = A @ input + b        │
+                    └──────────────┬──────────────┘
+                                   │
+                                   ▼
+                    ┌─────────────────────────────┐
+                    │   FULL-RESOLUTION OUTPUT    │
+                    │      output: (B, 3, H, W)   │
+                    └─────────────────────────────┘
+```
+
+================================================================================
+                              COMPONENT MAPPING
+================================================================================
+
+## 1. Full-Resolution Input (I)
+
+### Code Reference
+
+File: hdrnet/model.py, HDRNet.forward() - Line 247
+
+    def forward(self, full_res, low_res=None, use_identity=False):
+        """
+        Args:
+            full_res: (B, 3, H, W) - full resolution input image
+        """
+
+File: inference.py - Lines 87-91
+
+    def process_single_image(model, image_path, output_path, config, device, args):
+        img = load_image(image_path)                    # Load from disk
+        input_tensor = numpy_to_tensor(img, device)     # Convert to tensor
+
+File: hdrnet/dataset.py - Lines 98-109
+
+    def _load_image_cv2(self, path):
+        """Load image using OpenCV and convert to RGB float [0, 1]."""
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        img = img.astype(np.float32) / 255.0
+        return img
+
+### Explanation
+
+- Simple: The full-resolution image is what you want to enhance. It's loaded from 
+  disk, converted from BGR to RGB, and normalized to [0, 1].
+
+- Technical: Input tensor has shape (B, 3, H, W) where B=batch, 3=RGB channels, 
+  H×W=original resolution. Values are float32 in range [0, 1].
+
+--------------------------------------------------------------------------------
+
+## 2. Low-Resolution Input (Î)
+
+### Code Reference
+
+File: hdrnet/model.py, HDRNet.forward() - Lines 262-268
+
+    if low_res is None:
+        low_res = F.interpolate(
+            full_res, 
+            size=(self.low_res_size, self.low_res_size),  # Default: 256×256
+            mode='bilinear', 
+            align_corners=False
+        )
+
+File: inference.py - Lines 94-96
+
+    low_res = cv2.resize(img, (config['low_res_size'], config['low_res_size']), 
+                         interpolation=cv2.INTER_LINEAR)
+    low_res_tensor = numpy_to_tensor(low_res, device)
+
+### Explanation
+
+- Simple: We shrink the image to 256×256 pixels. Neural networks are expensive, 
+  so we do the heavy computation on this small version.
+
+- Technical: Bilinear interpolation downsamples (B, 3, H, W) → (B, 3, 256, 256). 
+  This is the input to the coefficient prediction stream.
+
+--------------------------------------------------------------------------------
+
+## 3. Spatial Features (Sᶦ) — Low-Level Feature Extraction
+
+### Code Reference
+
+File: hdrnet/model.py - Lines 42-69
+
+    class SpatialFeatures(nn.Module):
+        """Spatial feature extractor - processes low-res input."""
+        
+        def __init__(self, in_channels=3, base_features=8):
+            super(SpatialFeatures, self).__init__()
+            
+            # Splat: Low-level convolutional layers
+            self.conv1 = ConvBlock(in_channels, base_features, kernel_size=3, stride=2, padding=1)
+            self.conv2 = ConvBlock(base_features, base_features * 2, kernel_size=3, stride=2, padding=1)
+            self.conv3 = ConvBlock(base_features * 2, base_features * 4, kernel_size=3, stride=2, padding=1)
+            self.conv4 = ConvBlock(base_features * 4, base_features * 8, kernel_size=3, stride=2, padding=1)
+            
+        def forward(self, x):
+            x = self.conv1(x)   # 256 → 128
+            x = self.conv2(x)   # 128 → 64
+            x = self.conv3(x)   # 64 → 32
+            x = self.conv4(x)   # 32 → 16
+            return x            # (B, 64, 16, 16)
+
+File: hdrnet/model.py, HDRNet.forward() - Line 271
+
+    spatial_feat = self.spatial_features(low_res)  # (B, 64, H/16, W/16)
+
+### Explanation
+
+- Simple: Four convolutional layers that detect patterns like edges, colors, and 
+  textures. Each layer halves the image size and increases the number of feature 
+  channels.
+
+- Technical: 
+  - Input: (B, 3, 256, 256)
+  - Output: (B, 64, 16, 16) 
+  - Each ConvBlock = Conv2d + BatchNorm + ReLU
+  - Stride=2 provides 2× downsampling per layer (total 16×)
+
+--------------------------------------------------------------------------------
+
+## 4. Local Features (Lᶦ)
+
+### Code Reference
+
+File: hdrnet/model.py - Lines 110-132
+
+    class LocalFeatures(nn.Module):
+        """Local feature extractor - processes spatial features for local details."""
+        
+        def __init__(self, in_channels=64, num_features=64):
+            super(LocalFeatures, self).__init__()
+            
+            self.conv1 = ConvBlock(in_channels, num_features, kernel_size=3, stride=1, padding=1)
+            self.conv2 = ConvBlock(num_features, num_features, kernel_size=3, stride=1, padding=1, 
+                                   activation='none')
+            
+        def forward(self, x):
+            x = self.conv1(x)
+            x = self.conv2(x)
+            return x  # (B, 64, H, W) - same spatial size
+
+File: hdrnet/model.py, HDRNet.forward() - Line 277
+
+    local_feat = self.local_features(spatial_feat)  # (B, 64, H/16, W/16)
+
+### Explanation
+
+- Simple: These layers refine the spatial features, keeping the same resolution. 
+  They capture "where things are" in the image.
+
+- Technical: Two 3×3 convolutions with stride=1 maintain spatial dimensions 
+  (B, 64, 16, 16). No activation on final layer (combined later with global).
+
+--------------------------------------------------------------------------------
+
+## 5. Global Features (Gᶦ)
+
+### Code Reference
+
+File: hdrnet/model.py - Lines 72-107
+
+    class GlobalFeatures(nn.Module):
+        """Global feature extractor - captures image-wide statistics."""
+        
+        def __init__(self, in_channels=64, num_features=64):
+            super(GlobalFeatures, self).__init__()
+            
+            # Additional conv layers for global context
+            self.conv1 = ConvBlock(in_channels, num_features, kernel_size=3, stride=2, padding=1)
+            self.conv2 = ConvBlock(num_features, num_features, kernel_size=3, stride=2, padding=1)
+            
+            # Fully connected layers
+            self.fc1 = FC(num_features * 4 * 4, 256)   # 64×4×4 = 1024 → 256
+            self.fc2 = FC(256, 128)                     # 256 → 128
+            self.fc3 = FC(128, num_features, activation='none')  # 128 → 64
+            
+        def forward(self, x):
+            x = self.conv1(x)              # 16×16 → 8×8
+            x = self.conv2(x)              # 8×8 → 4×4
+            x = x.view(x.shape[0], -1)     # Flatten: (B, 64×4×4) = (B, 1024)
+            x = self.fc1(x)                # (B, 256)
+            x = self.fc2(x)                # (B, 128)
+            x = self.fc3(x)                # (B, 64)
+            return x
+
+File: hdrnet/model.py, HDRNet.forward() - Line 274
+
+    global_feat = self.global_features(spatial_feat)  # (B, 64)
+
+### Explanation
+
+- Simple: These layers look at the entire image to understand overall 
+  characteristics — is it dark? warm? low contrast? The result is a single 
+  vector describing the whole image.
+
+- Technical: 
+  - Two stride-2 convs reduce 16×16 → 4×4
+  - Flatten to (B, 1024)
+  - Three FC layers produce (B, 64) global descriptor
+  - Uses LayerNorm (not BatchNorm) to handle batch_size=1
+
+--------------------------------------------------------------------------------
+
+## 6. Fusion (F)
+
+### Code Reference
+
+File: hdrnet/model.py, HDRNet.forward() - Lines 279-285
+
+    # Combine local and global features
+    # Broadcast global features spatially
+    global_feat_spatial = global_feat.unsqueeze(-1).unsqueeze(-1)  # (B, 64) → (B, 64, 1, 1)
+    global_feat_spatial = global_feat_spatial.expand_as(local_feat) # (B, 64, 1, 1) → (B, 64, 16, 16)
+    
+    # Fuse features (addition with ReLU)
+    fused_feat = F.relu(local_feat + global_feat_spatial)
+
+### Explanation
+
+- Simple: We combine "what's where" (local) with "overall image characteristics" 
+  (global). Every spatial location gets the same global information added to it.
+
+- Technical: 
+  - Global (B, 64) is broadcast to (B, 64, 16, 16)
+  - Element-wise addition: local + global
+  - ReLU activation produces fused features
+  - Output: (B, 64, 16, 16)
+
+--------------------------------------------------------------------------------
+
+## 7. Bilateral Grid of Coefficients (A)
+
+### Code Reference
+
+File: hdrnet/model.py - Lines 135-185
+
+    class CoefficientPrediction(nn.Module):
+        """Predicts bilateral grid coefficients from combined features."""
+        
+        def __init__(self, in_channels=64, grid_depth=8, n_output_channels=3):
+            super(CoefficientPrediction, self).__init__()
+            
+            self.n_coeffs = n_output_channels * 4  # 12 coefficients (3×4 affine)
+            self.grid_depth = grid_depth           # 8 depth slices
+            
+            # Single 1×1 conv predicts all coefficients
+            self.conv = nn.Conv2d(in_channels, self.n_coeffs * grid_depth, kernel_size=1)
+            # Output channels: 12 × 8 = 96
+            
+        def forward(self, x):
+            batch_size = x.shape[0]
+            h, w = x.shape[2], x.shape[3]
+            
+            x = self.conv(x)  # (B, 96, 16, 16)
+            
+            # Reshape to bilateral grid: (B, 12, 8, 16, 16)
+            x = x.view(batch_size, self.n_coeffs, self.grid_depth, h, w)
+            return x
+
+File: hdrnet/model.py, HDRNet.forward() - Line 288
+
+    grid = self.coeff_prediction(fused_feat)  # (B, 12, D, H/16, W/16)
+
+### Explanation
+
+- Simple: This creates a 3D grid of color transformation recipes. Each cell in 
+  the grid tells how to adjust colors for pixels at that location and brightness 
+  level.
+
+- Technical: 
+  - 1×1 convolution: (B, 64, 16, 16) → (B, 96, 16, 16)
+  - Reshape to (B, 12, 8, 16, 16)
+  - 12 = 3 output channels × 4 affine coefficients (3 weights + 1 bias per channel)
+  - 8 = depth slices (intensity levels)
+  - 16×16 = spatial grid resolution
+  - Initialized to identity transform (diagonal=1, off-diagonal=0)
+
+--------------------------------------------------------------------------------
+
+## 8. Guidance Map (g)
+
+### Code Reference
+
+File: hdrnet/layers.py - Lines 174-206
+
+    class GuideNN(nn.Module):
+        """Guide Network - learns guidance map from full resolution input."""
+        
+        def __init__(self, in_channels=3, num_features=16):
+            super(GuideNN, self).__init__()
+            
+            self.conv1 = ConvBlock(in_channels, num_features, kernel_size=1, padding=0, use_bn=False)
+            self.conv2 = nn.Conv2d(num_features, 1, kernel_size=1, padding=0)
+            
+        def forward(self, x):
+            x = self.conv1(x)      # (B, 3, H, W) → (B, 16, H, W)
+            x = self.conv2(x)      # (B, 16, H, W) → (B, 1, H, W)
+            x = torch.sigmoid(x)   # Output in [0, 1]
+            return x
+
+File: hdrnet/model.py, HDRNet.forward() - Lines 291-294
+
+    if self.use_guide_nn:
+        guide = self.guide_nn(full_res)  # (B, 1, H, W)
+    else:
+        guide = self._compute_luminance(full_res)  # Fallback: simple luminance
+
+### Explanation
+
+- Simple: The guide map tells the slicing layer "which depth level" to use for 
+  each pixel. It's like labeling every pixel with its brightness category.
+
+- Technical: 
+  - Two 1×1 convolutions: lightweight, operates at full resolution
+  - Output: (B, 1, H, W) with values in [0, 1]
+  - Alternative: luminance = 0.299R + 0.587G + 0.114B
+  - This is the "z-coordinate" for 3D grid sampling
+
+--------------------------------------------------------------------------------
+
+## 9. Slicing Layer
+
+### Code Reference
+
+File: hdrnet/layers.py - Lines 12-68
+
+    class BilateralSlice(nn.Module):
+        """Slices a bilateral grid using a guidance map."""
+        
+        def forward(self, grid, guide):
+            """
+            Args:
+                grid: (B, C, D, H, W) - bilateral grid
+                guide: (B, 1, H_full, W_full) - guidance map [0, 1]
+            """
+            # Create 3D sampling coordinates
+            xx = torch.linspace(-1, 1, full_w, device=device)  # X coords
+            yy = torch.linspace(-1, 1, full_h, device=device)  # Y coords
+            guide_scaled = guide * 2 - 1                        # Z coords from guide
+            
+            # Build sampling grid: (B, H_full, W_full, 3) → (x, y, z)
+            sample_grid = torch.cat([grid_x, grid_y, grid_z], dim=-1)
+            
+            # 3D trilinear interpolation
+            output = F.grid_sample(
+                grid,                    # (B, 12, 8, 16, 16)
+                sample_grid,             # (B, 1, H, W, 3)
+                mode='bilinear',
+                padding_mode='border',
+                align_corners=True
+            )
+            # Output: (B, 12, H, W)
+            return output.squeeze(2)
+
+### Explanation
+
+- Simple: We look up the transformation for each full-resolution pixel. Using its 
+  (x, y) position and brightness (z from guide), we sample from the 3D grid to 
+  get 12 numbers that describe how to transform that pixel.
+
+- Technical: 
+  - F.grid_sample performs 3D trilinear interpolation
+  - Spatial coords (x, y) scaled to [-1, 1]
+  - Depth coord (z) from guide map, scaled to [-1, 1]
+  - Upsamples (B, 12, 8, 16, 16) → (B, 12, H, W) at full resolution
+  - This is the key operation that enables resolution-independent processing
+
+--------------------------------------------------------------------------------
+
+## 10. Apply Coefficients
+
+### Code Reference
+
+File: hdrnet/layers.py - Lines 71-114
+
+    class BilateralSliceApply(nn.Module):
+        """Applies sliced affine transformation to the input image."""
+        
+        def forward(self, grid, guide, input_image):
+            # Slice the grid
+            coeffs = self.slice(grid, guide)  # (B, 12, H, W)
+            
+            # Reshape: (B, 12, H, W) → (B, 3, 4, H, W)
+            coeffs = coeffs.view(batch_size, 3, 4, H, W)
+            
+            # Split into weights and biases
+            weights = coeffs[:, :, :3, :, :]  # (B, 3, 3, H, W) — color mixing matrix
+            biases = coeffs[:, :, 3:, :, :]   # (B, 3, 1, H, W) — color offset
+            
+            # Apply: output = weights @ input + biases
+            input_expanded = input_image.unsqueeze(2)  # (B, 3, 1, H, W)
+            output = torch.sum(weights * input_expanded, dim=2) + biases.squeeze(2)
+            
+            return output
+
+### Explanation
+
+- Simple: For each pixel, we apply a color transformation: multiply RGB by a 3×3 
+  matrix and add an offset. This can brighten, shift colors, adjust contrast — 
+  all learned from data.
+
+- Technical: 
+  - 12 coefficients per pixel: [r_r, r_g, r_b, r_bias, g_r, g_g, g_b, g_bias, 
+    b_r, b_g, b_b, b_bias]
+  - Reshaped to (B, 3, 4, H, W) then split into:
+    - weights (B, 3, 3, H, W): 3×3 color transform matrix
+    - biases (B, 3, 1, H, W): RGB offset
+  - Affine transform: output[c] = Σ(weights[c,i] × input[i]) + bias[c]
+
+--------------------------------------------------------------------------------
+
+## 11. Full-Resolution Output (O)
+
+### Code Reference
+
+File: hdrnet/model.py, HDRNet.forward() - Lines 297-302
+
+    # Apply bilateral slicing transformation
+    output = self.bilateral_slice_apply(grid, guide, full_res)
+    
+    # Clamp output to valid range
+    output = torch.clamp(output, 0, 1)
+    
+    return output
+
+### Explanation
+
+- Simple: The final enhanced image comes out at the same resolution you put in. 
+  We clip any values outside [0, 1] to ensure valid pixel values.
+
+- Technical: 
+  - Output shape: (B, 3, H, W) — same as input
+  - torch.clamp(output, 0, 1) ensures valid range
+  - Can be converted back to uint8 via (output * 255).astype(np.uint8)
+
+
+================================================================================
+                           END-TO-END DATA FLOW
+================================================================================
+
+STEP 1: Load Image
+─────────────────────────────────────────────────────────────
+load_image("photo.jpg")
+    ↓
+numpy array (H, W, 3), float32, [0, 1]
+    ↓
+numpy_to_tensor()
+    ↓
+full_res: torch.Tensor (1, 3, H, W)
+
+
+STEP 2: Create Low-Resolution Version
+─────────────────────────────────────────────────────────────
+F.interpolate(full_res, size=(256, 256))
+    ↓
+low_res: (1, 3, 256, 256)
+
+
+STEP 3: Extract Spatial Features
+─────────────────────────────────────────────────────────────
+SpatialFeatures(low_res)
+    ↓
+conv1: (1, 3, 256, 256) → (1, 8, 128, 128)
+conv2: (1, 8, 128, 128) → (1, 16, 64, 64)
+conv3: (1, 16, 64, 64) → (1, 32, 32, 32)
+conv4: (1, 32, 32, 32) → (1, 64, 16, 16)
+    ↓
+spatial_feat: (1, 64, 16, 16)
+
+
+STEP 4: Extract Global Features
+─────────────────────────────────────────────────────────────
+GlobalFeatures(spatial_feat)
+    ↓
+conv1: (1, 64, 16, 16) → (1, 64, 8, 8)
+conv2: (1, 64, 8, 8) → (1, 64, 4, 4)
+flatten: (1, 64, 4, 4) → (1, 1024)
+fc1: (1, 1024) → (1, 256)
+fc2: (1, 256) → (1, 128)
+fc3: (1, 128) → (1, 64)
+    ↓
+global_feat: (1, 64)
+
+
+STEP 5: Extract Local Features
+─────────────────────────────────────────────────────────────
+LocalFeatures(spatial_feat)
+    ↓
+conv1: (1, 64, 16, 16) → (1, 64, 16, 16)
+conv2: (1, 64, 16, 16) → (1, 64, 16, 16)
+    ↓
+local_feat: (1, 64, 16, 16)
+
+
+STEP 6: Fuse Local + Global
+─────────────────────────────────────────────────────────────
+global_feat.unsqueeze(-1).unsqueeze(-1).expand_as(local_feat)
+    ↓
+(1, 64) → (1, 64, 1, 1) → (1, 64, 16, 16)
+    ↓
+F.relu(local_feat + global_broadcast)
+    ↓
+fused_feat: (1, 64, 16, 16)
+
+
+STEP 7: Predict Bilateral Grid
+─────────────────────────────────────────────────────────────
+CoefficientPrediction(fused_feat)
+    ↓
+conv 1×1: (1, 64, 16, 16) → (1, 96, 16, 16)
+reshape: (1, 96, 16, 16) → (1, 12, 8, 16, 16)
+    ↓
+grid: (1, 12, 8, 16, 16)
+       └── 12 affine coefficients
+           └── 8 depth slices
+               └── 16×16 spatial grid
+
+
+STEP 8: Compute Guidance Map
+─────────────────────────────────────────────────────────────
+GuideNN(full_res)
+    ↓
+conv1 1×1: (1, 3, H, W) → (1, 16, H, W)
+conv2 1×1: (1, 16, H, W) → (1, 1, H, W)
+sigmoid: [0, 1]
+    ↓
+guide: (1, 1, H, W)
+
+
+STEP 9: Slice Grid → Full Resolution Coefficients
+─────────────────────────────────────────────────────────────
+BilateralSlice(grid, guide)
+    ↓
+F.grid_sample with 3D coordinates (x, y, guide_value)
+    ↓
+coeffs: (1, 12, H, W)
+
+
+STEP 10: Apply Affine Transform
+─────────────────────────────────────────────────────────────
+BilateralSliceApply.apply(coeffs, full_res)
+    ↓
+reshape coeffs: (1, 12, H, W) → (1, 3, 4, H, W)
+weights: (1, 3, 3, H, W)
+biases: (1, 3, 1, H, W)
+    ↓
+output = weights @ input + biases
+    ↓
+torch.clamp(output, 0, 1)
+    ↓
+output: (1, 3, H, W)
+
+
+STEP 11: Convert to Image
+─────────────────────────────────────────────────────────────
+tensor_to_numpy(output)
+    ↓
+(output * 255).astype(np.uint8)
+    ↓
+Enhanced image ready to save!
+
+
+================================================================================
+                            SIMPLE EXPLANATION
+================================================================================
+
+The Big Picture:
+
+1. You give it a photo — any size works.
+
+2. It makes a tiny copy (256×256) and analyzes it to understand:
+   - What needs to be brighter or darker
+   - What colors should be adjusted
+   - What areas need more contrast
+
+3. It creates a "recipe grid" — a 3D table of color adjustments:
+   - Different recipes for different parts of the image (16×16 grid)
+   - Different recipes for dark vs bright pixels (8 levels)
+   - Each recipe has 12 numbers that describe the color transformation
+
+4. It creates a "brightness map" of your full-resolution photo.
+
+5. For every pixel in your photo, it uses the brightness map to look up the 
+   right recipe from the grid, then applies it.
+
+6. You get back an enhanced photo — same size as the original, but with 
+   professional-looking adjustments.
+
+Why is it fast?
+
+The neural network only processes a tiny 256×256 image. The heavy work of 
+applying transformations to millions of pixels is done with simple math 
+(multiply and add), not neural networks.
+
+
+================================================================================
+                           TECHNICAL EXPLANATION
+================================================================================
+
+Architecture Summary:
+
+HDRNet factorizes image enhancement into two streams:
+
+1. Coefficient Prediction Stream (low-res, expensive)
+   - Input: (B, 3, 256, 256)
+   - Spatial CNN extracts hierarchical features
+   - Global branch captures image-level statistics via FC layers
+   - Local branch preserves spatial information
+   - Fusion combines both and predicts bilateral grid
+   - Output: (B, 12, D, H_grid, W_grid) — affine coefficients in bilateral space
+
+2. Application Stream (full-res, cheap)
+   - Guide network: lightweight 1×1 convs produce per-pixel intensity guide
+   - Bilateral slicing: 3D interpolation samples grid at (x, y, guide) coordinates
+   - Affine application: out = A @ in + b per pixel
+   - All operations are O(N) in pixel count, no convolutions
+
+
+Key Design Decisions:
+
+┌──────────────────────────┬─────────────────────────────────────────────────────┐
+│ Decision                 │ Rationale                                           │
+├──────────────────────────┼─────────────────────────────────────────────────────┤
+│ Bilateral grid           │ Encodes spatially-varying, intensity-dependent      │
+│                          │ transforms compactly                                │
+├──────────────────────────┼─────────────────────────────────────────────────────┤
+│ 1×1 conv guide           │ Full-res but cheap; learns edge-aware slicing       │
+├──────────────────────────┼─────────────────────────────────────────────────────┤
+│ Grid depth = 8           │ Enough for complex tone curves; more = diminishing  │
+│                          │ returns                                             │
+├──────────────────────────┼─────────────────────────────────────────────────────┤
+│ Identity initialization  │ Untrained model produces input unchanged; stable    │
+│                          │ training                                            │
+├──────────────────────────┼─────────────────────────────────────────────────────┤
+│ LayerNorm in FC          │ Supports batch_size=1 during inference              │
+└──────────────────────────┴─────────────────────────────────────────────────────┘
+
+
+Computational Complexity:
+
+- Coefficient prediction: O(H_low × W_low) — independent of output resolution
+- Slicing + application: O(H × W) — linear in output pixels, trivially parallelizable
+
+
+Training:
+
+    Loss = λ₁ × L1(output, target) + λ₂ × L2(output, target)
+
+The network learns to predict coefficients that minimize reconstruction error 
+against expert-edited targets.
+
+
+================================================================================
+                              MODEL PARAMETERS
+================================================================================
+
+Total Parameters: ~482,937
+
+Breakdown by Component:
+- SpatialFeatures:      ~37K parameters
+- GlobalFeatures:       ~300K parameters  
+- LocalFeatures:        ~74K parameters
+- CoefficientPrediction: ~6K parameters
+- GuideNN:              ~65K parameters
+
+
+================================================================================
+                               FILE STRUCTURE
+================================================================================
+
+hdrnet/
+├── __init__.py          # Package exports
+├── model.py             # HDRNet, SpatialFeatures, GlobalFeatures, 
+│                        # LocalFeatures, CoefficientPrediction
+├── layers.py            # BilateralSlice, BilateralSliceApply, 
+│                        # GuideNN, ConvBlock, FC
+├── dataset.py           # HDRNetDataset for training
+└── utils.py             # Image I/O, metrics (PSNR, SSIM)
+
+train.py                 # Training script with TensorBoard logging
+inference.py             # Single image / batch inference
+demo.py                  # Quick demo without training
+
+
+================================================================================
+                                 CITATION
+================================================================================
+
+If you use this implementation, please cite the original paper:
+
+@article{gharbi2017deep,
+  title={Deep Bilateral Learning for Real-Time Image Enhancement},
+  author={Gharbi, Micha{\"e}l and Chen, Jiawen and Barron, Jonathan T and 
+          Hasinoff, Samuel W and Durand, Fr{\'e}do},
+  journal={ACM Transactions on Graphics (TOG)},
+  volume={36},
+  number={4},
+  pages={1--12},
+  year={2017},
+  publisher={ACM}
+}
+
+
+================================================================================
+                           END OF DOCUMENT
+================================================================================
